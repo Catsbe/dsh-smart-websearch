@@ -1,7 +1,7 @@
 {
   "name": "dsh-smart-websearch",
-  "version": "0.3.0",
-  "description": "Smart web search + fetch provider for DeepSeek Harness. Auto-detects local HTTP proxy ports (fallback 7890), routes CN direct / overseas via proxy, hedged multi-engine fallback, detailed error diagnostics, boilerplate pruning, SPA JSON recovery, and a Settings UI.",
+  "version": "0.4.0",
+  "description": "Lean smart web search + fetch provider for DeepSeek Harness. Protocol-level HTTP/SOCKS5 proxy detection, CN-direct / overseas routing, 5-engine hedge (Bing, Baidu, keyless Exa/Tavily, DDG-Lite), cooldown guard, Markdown negotiation, SSRF guard, boilerplate pruning, SPA JSON recovery, and Settings UI.",
   "type": "module",
   "main": "lib/index.js",
   "icon": "icon.svg",
@@ -52,7 +52,10 @@
     "web-search",
     "bing",
     "baidu",
+    "exa",
+    "tavily",
     "duckduckgo",
+    "socks5",
     "smart-search",
     "search-hygiene"
   ],

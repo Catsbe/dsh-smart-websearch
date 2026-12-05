@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Smart web search",
-    "description": "Smart web_search and web_fetch providers: auto-detects local HTTP proxy ports (fallback 7890), language-aware CN-direct / overseas-proxy routing, hedged multi-engine fallback, detailed error diagnostics, boilerplate pruning, and SPA JSON recovery. Configuring a proxy port makes overseas search and fetching faster and more accurate."
+    "description": "Lean web_search and web_fetch providers: protocol-level HTTP/SOCKS5 proxy detection (TUN-safe), 5-engine hedge (Bing, Baidu, keyless Exa/Tavily, DDG-Lite), cooldown guard, Markdown negotiation, SSRF guard, boilerplate pruning, and SPA JSON recovery."
   }
 }
