@@ -5,6 +5,7 @@ import zlib from "node:zlib";
 import {
   makeSearchProvider,
   makeFetchProvider,
+  createEngineStats,
   searchBing,
   searchBaidu,
   searchDdgLite,
@@ -214,6 +215,35 @@ console.log("T2 baidu mu extraction, redirect fallback & anti-bot");
   </body></html>`;
   const baiduRep = await searchBaidu("测试查询", 2, {}, undefined, { ...baseCfg, blockedDomains: ["csdn.net"] }, async () => htmlRes(baiduBlockedPage));
   ok(baiduRep.length === 2 && baiduRep[0].url === "https://ok1.example/1" && baiduRep[1].url === "https://ok2.example/2", "baidu replaces blocked domain from later results");
+
+  // Ads, aladdin cards and Baidu-owned non-content cards must never reach the results
+  const baiduAdPage = `<html><body>
+    <div class="result c-container" tpl="www_index" mu="https://ad.example/landing"><h3><a href="https://www.baidu.com/baidu.php?url=a00000ABC">测试查询 广告 TRAE</a></h3><span class="content-right">测试查询 广告</span><span class="ec-tuiguang ecfc-tuiguang" data-tuiguang='{"linkLabel":"商业推广"}'>广告</span></div>
+    <div class="result-op c-container" tpl="jy_wenku_wenshu" mu="http://wenku.baidu.com/search?fr=aladdin266&amp;ind=0&amp;word=测试查询"><h3><a href="http://www.baidu.com/link?url=wenku">测试查询 文库攻略</a></h3><span class="content-right">测试查询 文库</span></div>
+    <div class="result-op c-container" tpl="ai_search_recommend" mu="http://nourl.ubs.baidu.com/61673"><h3><a href="https://chat.baidu.com/search?dyTabStr=MCwx">测试查询 文心助手</a></h3><span class="content-right">测试查询 AI</span></div>
+    <div class="result c-container" mu="https://organic.example/1"><h3><a href="http://www.baidu.com/link?url=ok">测试查询 正常结果</a></h3><span class="content-right">测试查询 正常</span></div>
+    <div class="result c-container" mu="https://baike.baidu.com/item/测试查询"><h3><a href="http://www.baidu.com/link?url=baike">测试查询 百科</a></h3><span class="content-right">测试查询 百科</span></div>
+  </body></html>`;
+  let adRedirectHits = 0;
+  const baiduAds = await searchBaidu("测试查询", 8, {}, undefined, baseCfg, async (url, opts) => {
+    const s = String(url);
+    if (s.includes("baidu.com/s")) return htmlRes(baiduAdPage);
+    if (s.includes("baidu.com/link?url=wenku")) {
+      adRedirectHits++;
+      return { ok: false, status: 302, headers: new Headers({ location: "https://wenku.baidu.com/view/abc?fr=aladdin266&ind=1&aigcsid=xyz" }), body: null };
+    }
+    if (s.includes("baidu.com/link?url=ok")) {
+      return { ok: false, status: 302, headers: new Headers({ location: "https://organic.example/1" }), body: null };
+    }
+    if (s.includes("baidu.com/link?url=baike")) {
+      return { ok: false, status: 302, headers: new Headers({ location: "https://baike.baidu.com/item/测试查询" }), body: null };
+    }
+    if (s.includes("baidu.php")) { adRedirectHits++; return { ok: false, status: 302, headers: new Headers({ location: "https://ad.example/landing" }), body: null }; }
+    throw new Error("unexpected url " + s);
+  });
+  ok(baiduAds.length === 2 && baiduAds[0].url === "https://organic.example/1" && baiduAds[1].url === "https://baike.baidu.com/item/测试查询", "baidu drops ad / aladdin / AI-card results and keeps organic + baike");
+  ok(!baiduAds.some((r) => /baidu\.php|wenku\.baidu\.com|chat\.baidu\.com|ad\.example/.test(r.url)), "no ad redirect, wenku aladdin or chat.baidu URL leaks into results");
+  ok(adRedirectHits === 1, "baidu.php ad redirect is never resolved (only the wenku link? was followed)");
 }
 
 // T3 DDG-Lite: uddg decode, relevance & anti-bot
@@ -327,6 +357,39 @@ console.log("T5 hedge, cooldown, inflight dedup, cacheKey & blockedDomains");
   await provider.search({ query: "测试查询", maxResults: 5, timeRange: "day" });
   ok(baiduCalls === 3, "different timeRange bypassed cache");
   ok(provider.getStats().some((s) => s.name === "bing-cn" && s.coolingMs > 0), "engineStats exposes cooldown state");
+
+  // Empty-streak cooldown: 3 consecutive empty answers -> short cooldown (a single niche miss never penalises)
+  const st = createEngineStats();
+  st.recordSuccess("e", 10, 0);
+  st.recordSuccess("e", 10, 0);
+  ok(!st.isCooling("e"), "two empty answers do not cool an engine");
+  st.recordSuccess("e", 10, 0);
+  const stSnap = st.snapshot().find((s) => s.name === "e");
+  ok(st.isCooling("e") && stSnap?.cooldownReason === "empty" && stSnap.coolingMs > 0 && stSnap.coolingMs <= 300000, "third consecutive empty triggers a short empty cooldown");
+  ok(!st.isCooling("e", Date.now() + 300001), "empty cooldown expires");
+  st.recordSuccess("e", 10, 2);
+  ok(!st.isCooling("e") && st.snapshot().find((s) => s.name === "e")?.emptyStreak === 0, "a successful answer clears the empty streak and cooldown");
+
+  // Provider level: a persistently empty engine (Bing serving junk through this exit) is skipped after 3 empties
+  let emptyBingCalls = 0;
+  const pEmpty = makeSearchProvider({
+    cfg: { ...baseCfg, cacheTtlMs: 0 },
+    engines: ["bing", "baidu"],
+    maxResults: 3,
+    proxy: null,
+    fetchImpl: async (url) => {
+      if (String(url).includes("bing.com")) {
+        emptyBingCalls++;
+        return htmlRes(bingHtml([["新加坡模特经纪", "https://models.example/sg", "模特 经纪"]]));
+      }
+      return htmlRes(`<html><body><div class="result c-container" mu="https://ok.example/1"><h3><a href="https://ok.example/1">测试查询 结果</a></h3><span class="content-right">测试查询</span></div></body></html>`);
+    },
+  });
+  for (const q of ["测试查询一", "测试查询二", "测试查询三", "测试查询四"]) {
+    await pEmpty.search({ query: q, maxResults: 3 });
+  }
+  ok(emptyBingCalls === 3, "bing-cn skipped on the 4th search after 3 consecutive empty answers");
+  ok(pEmpty.getStats().find((s) => s.name === "bing-cn")?.cooldownReason === "empty", "engineStats reports the empty cooldown reason");
 }
 
 // T6 Native Proxy Plumbing: HTTP auth, redirect res.url, SOCKS5, gzip/br + premature close

@@ -99,6 +99,103 @@ ok("dedup identical blocks", () => {
   assert.equal(ex.blockCount, 1);
 });
 
+/* ── body-first extraction for SPA state dumps (signal vs noise) ── */
+const tcBody = "# 深入理解 Serverless 架构\n\n"
+  + "Serverless 让开发者专注于业务逻辑，基础设施由云厂商托管，BODYMARKER 段落。\n".repeat(60)
+  + "\n## 核心结论\n\nBODYMARKER_END 正文结束标记。";
+const tcNavList = Array.from({ length: 40 }, (_, i) => ({
+  id: i,
+  name: `导航菜单项${i}`,
+  url: `/nav/${i}`,
+  subMenu: [{ name: `子菜单${i}`, url: `/nav/${i}/sub` }],
+}));
+const tcNextData = {
+  props: {
+    pageProps: {
+      navList: tcNavList,
+      "activity-popup": { title: "限时活动", desc: "ACTIVITYNOISE 立即领取代金券" },
+      "header-advertisement": { text: "ADVERTNOISE 腾讯云广告位" },
+      textLink: [{ name: "百科词条", url: "https://baike.example/word" }],
+      tdk: { title: "SEO标题", description: "SEO描述 TDKMETA", keywords: "SEO关键词" },
+      session: { uid: "u123", sid: "SESSIONNOISE" },
+      buildId: "BUILDIDNOISE",
+      assetPrefix: "https://cdn.example",
+      gssp: true,
+      fallback: {
+        '#url:"/api/article/detail?id=2775299"': {
+          articleInfo: {
+            title: "深入理解 Serverless 架构",
+            content: tcBody,
+            author: { nickname: "云原生作者" },
+            publishTime: "2026-11-20 10:00:00",
+          },
+        },
+      },
+    },
+  },
+  page: "/developer/article/[id]",
+  query: { id: "2775299" },
+  buildId: "BUILDIDNOISE",
+  __N_SSP: true,
+};
+const tcHtml = `<html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(tcNextData)}</script></body></html>`;
+
+ok("A: __NEXT_DATA__ body-first keeps body, drops nav/ad/SEO/session/build noise", () => {
+  const ex = extractEmbeddedData(tcHtml);
+  assert.equal(ex.found, true);
+  assert.ok(ex.text.includes("BODYMARKER_END"), "body tail recovered");
+  assert.ok(ex.text.includes("Serverless 让开发者专注于业务逻辑"), "body paragraph recovered");
+  assert.ok(ex.text.includes("2026-11-20"), "short high-signal publish time kept");
+  assert.ok(ex.text.includes("云原生作者"), "short high-signal author nickname kept");
+  for (const noise of ["导航菜单项", "ACTIVITYNOISE", "ADVERTNOISE", "TDKMETA", "SESSIONNOISE", "BUILDIDNOISE", "navList"]) {
+    assert.ok(!ex.text.includes(noise), `noise dropped: ${noise}`);
+  }
+  const full = JSON.stringify(tcNextData).length;
+  assert.ok(ex.text.length < full * 0.6, `output ${ex.text.length} chars < 60% of ${full} chars of state JSON`);
+});
+
+ok("B: no body candidate -> noise stripped but still found=true", () => {
+  const noBody = {
+    props: {
+      pageProps: {
+        navList: tcNavList,
+        "activity-popup": { text: "ACTIVITYNOISE2 活动弹窗" },
+        "header-advertisement": { text: "ADVERTNOISE2 广告位" },
+        textLink: [{ name: "百科词条2", url: "https://baike.example/word2" }],
+        tdk: { title: "SEO标题2", description: "SEO描述2" },
+        session: { sid: "SESSIONNOISE2" },
+        buildId: "BUILDIDNOISE2",
+        query: { id: "1" },
+        fallback: { x: { note: "FALLBACKNOISE" } },
+        pageInfo: { total: 12, pageSize: 20 },
+      },
+    },
+    page: "/list",
+    __N_SSP: true,
+  };
+  const html = `<html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(noBody)}</script></body></html>`;
+  const ex = extractEmbeddedData(html);
+  assert.equal(ex.found, true, "noise filtering must not turn the block into 'no data'");
+  assert.ok(ex.text.includes("__NEXT_DATA__"));
+  assert.ok(ex.text.includes('"total":12'), "short real fields survive");
+  for (const noise of ["导航菜单项", "ACTIVITYNOISE2", "ADVERTNOISE2", "SESSIONNOISE2", "BUILDIDNOISE2", "FALLBACKNOISE"]) {
+    assert.ok(!ex.text.includes(noise), `noise dropped: ${noise}`);
+  }
+});
+
+ok("C: over-long body truncated by maxChars without lone surrogates", () => {
+  const emojiBody = "😀".repeat(800) + "正文段落🧪内容。".repeat(40);
+  const data = { props: { pageProps: { articleInfo: { title: "Emoji 正文", content: emojiBody, publishTime: "2026-12-01" } } } };
+  const html = `<html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(data)}</script></body></html>`;
+  for (const maxChars of [280, 301, 302, 303, 400]) {
+    const ex = extractEmbeddedData(html, { maxChars });
+    assert.equal(ex.found, true);
+    assert.ok(ex.text.includes("truncated"), `body truncated at maxChars=${maxChars}`);
+    assert.ok(ex.text.includes("😀"), `body head kept at maxChars=${maxChars}`);
+    assert.ok(!/[\uD800-\uDFFF]/.test(ex.text.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, "")), `no lone UTF-16 surrogates at maxChars=${maxChars}`);
+  }
+});
+
 ok("pruneHtmlBoilerplate strips script/style/data:URI & keeps nested <article> + <title>", () => {
   const innerArticle = `<article><p>内部嵌套推荐卡片内容，也应当完整保留。</p></article>`;
   const bodyParagraph = "<p>这是核心技术文档的正文段落内容，详细讲解了配置与架构原理。</p>".repeat(25);
