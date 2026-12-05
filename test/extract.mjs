@@ -548,6 +548,35 @@ ok("M: weighted appendix keeps price/offers/specs ahead of a flood of ratings", 
   assert.ok(ex.text.includes("structured entries omitted"), "omission marker present");
 });
 
+ok("N: a literal __proto__ key in the state survives denoising", () => {
+  // JSON.parse creates a real own property named "__proto__" (an object literal would set the prototype).
+  const state = JSON.parse(`{"props":{"pageProps":{"navList":[{"t":"导航菜单项"}],"__proto__":{"PROTO_KEY_VALUE":"保留我","price":31.31}}}}`);
+  const ex = extractEmbeddedData(nextShellOf(state), { maxChars: 40000 });
+  assert.equal(ex.found, true);
+  assert.ok(ex.text.includes("PROTO_KEY_VALUE"), "__proto__ own property kept");
+  assert.ok(ex.text.includes("31.31"), "price under __proto__ kept");
+  assert.ok(!ex.text.includes("导航菜单项"), "pure noise still stripped");
+});
+
+ok("O: appendix reports when the structured scan limit was reached", () => {
+  const oBody = ("O_BODY_KEY_SENTENCE " + "正文内容，用来验证扫描上限标记。".repeat(120)).padEnd(6000, "。");
+  const o = {
+    props: {
+      pageProps: {
+        articleInfo: { plain: oBody },
+        reviewList: Array.from({ length: 5100 }, () => ({ rating: 5 })),
+      },
+    },
+  };
+  const full = JSON.stringify(o).length;
+  assert.ok(full >= 8000, `state JSON is >=8k (${full})`);
+  const ex = extractEmbeddedData(nextShellOf(o), { maxChars: 40000 });
+  assert.equal(ex.found, true);
+  assert.ok(ex.text.includes("body-first"), "body-first path taken");
+  assert.ok(ex.text.includes("O_BODY_KEY_SENTENCE"), "body recovered");
+  assert.ok(ex.text.includes("structured scan limit reached"), "scan-limit marker present");
+});
+
 ok("pruneHtmlBoilerplate strips script/style/data:URI & keeps nested <article> + <title>", () => {
   const innerArticle = `<article><p>内部嵌套推荐卡片内容，也应当完整保留。</p></article>`;
   const bodyParagraph = "<p>这是核心技术文档的正文段落内容，详细讲解了配置与架构原理。</p>".repeat(25);

@@ -245,6 +245,14 @@ console.log("T2 baidu mu extraction, redirect fallback & anti-bot");
   const baiduNatural = await searchBaidu("测试查询", 8, {}, undefined, baseCfg, async () => htmlRes(baiduNaturalPage));
   ok(baiduNatural.length === 4, "natural wenku / xueshu / haokan / pan results are kept");
 
+  // Third-party affiliate / click-tracking redirects are not source pages
+  const baiduAffiliatePage = `<html><body>
+    <div class="result c-container" mu="https://s.click.taobao.com/t?e=abc123"><h3><a href="http://www.baidu.com/link?url=aff">测试查询 淘宝推广</a></h3><span class="content-right">测试查询 推广</span></div>
+    <div class="result c-container" mu="https://item.taobao.com/item.htm?id=1"><h3><a href="http://www.baidu.com/link?url=tb">测试查询 淘宝商品</a></h3><span class="content-right">测试查询 商品</span></div>
+  </body></html>`;
+  const baiduAff = await searchBaidu("测试查询", 8, {}, undefined, baseCfg, async () => htmlRes(baiduAffiliatePage));
+  ok(baiduAff.length === 1 && baiduAff[0].url === "https://item.taobao.com/item.htm?id=1", "affiliate click-tracking link dropped, normal taobao item kept");
+
   // Filtered cards must be topped up from later organic results instead of shrinking the list
   const noiseCards = Array.from({ length: 12 }, (_, i) =>
     `<div class="result c-container" mu="http://nourl.ubs.baidu.com/${i}"><h3><a href="https://chat.baidu.com/search?i=${i}">测试查询 卡片${i}</a></h3><span class="content-right">测试查询</span></div>`).join("");
@@ -394,10 +402,12 @@ console.log("T5 hedge, cooldown, inflight dedup, cacheKey & blockedDomains");
 
   const stB = createEngineStats();
   stB.recordFailure("b", 10, new Error("bing bot-wall challenge (HTTP 202)"), { hasApiKey: false });
+  const bBefore = stB.snapshot().find((s) => s.name === "b");
   stB.recordSuccess("b", 10, 0);
   stB.recordSuccess("b", 10, 0);
   stB.recordSuccess("b", 10, 0);
-  ok(stB.snapshot().find((s) => s.name === "b")?.cooldownReason === "bot-wall", "empty streak never relabels an equal-strength bot-wall cooldown");
+  const bAfter = stB.snapshot().find((s) => s.name === "b");
+  ok(bAfter?.cooldownReason === "bot-wall" && bAfter.coolingMs <= bBefore.coolingMs + 100, "empty streak never relabels or extends an active bot-wall cooldown");
 
   // Provider level: a persistently empty engine (Bing serving junk through this exit) is skipped after 3 empties
   let emptyBingCalls = 0;
