@@ -210,7 +210,10 @@ ok("A3: 800-char advertisement under header-advertisement cannot beat the real b
       pageProps: {
         navList: navNoise(80, "A3"),
         commentList: commentNoise(60, "A3"),
-        "header-advertisement": { content: a3Ad },
+        // `adCopy` (not a content key): under the pruning rule a content-key string inside a noise
+        // subtree is deliberately kept, so an ad stored under `content` would survive denoising.
+        // "ad copy under a content key cannot become the body" is covered by test K.
+        "header-advertisement": { adCopy: a3Ad },
         fallback: { '#url:"/api/article/detail?id=3"': { articleInfo: { title: "A3 标题", plain: a3Body } } },
       },
     },
@@ -249,8 +252,10 @@ ok("B: no body candidate -> noise stripped but still found=true", () => {
     props: {
       pageProps: {
         navList: navNoise(12, "B"),
-        "activity-popup": { text: "ACTIVITYNOISE2 活动弹窗" },
-        "header-advertisement": { text: "ADVERTNOISE2 广告位" },
+        // Non-content field names: under the pruning rule a content-key string inside a noise
+        // subtree is deliberately preserved (that is how a buried body survives).
+        "activity-popup": { slogan: "ACTIVITYNOISE2 活动弹窗" },
+        "header-advertisement": { adCopy: "ADVERTNOISE2 广告位" },
         textLink: [{ name: "百科词条2", url: "https://baike.example/word2" }],
         tdk: { title: "SEO标题2", description: "SEO描述2" },
         session: { sid: "SESSIONNOISE2" },
@@ -393,7 +398,8 @@ ok("H: structured data under generic noise keys (page / meta) survives denoising
     props: {
       pageProps: {
         navList: navNoise(20, "H"),
-        "header-advertisement": { text: "H_AD_NOISE_TOKEN 广告位" },
+        // `adCopy` (not a content key) so this stays a "pure noise" subtree under the pruning rule.
+        "header-advertisement": { adCopy: "H_AD_NOISE_TOKEN 广告位" },
         page: { title: "T", price: 42.5, offers: [{ id: "p1", price: 42.5 }], specs: { cpu: "8 核" } },
         meta: { price: 42.5, offers: [{ id: "m1", price: 42.5 }], specs: { cpu: "8 核" } },
       },
@@ -418,11 +424,13 @@ ok("I: body-first appendix extracts price/offers/specs by key, not by prefix", (
         navList: navNoise(80, "I"),
         // Not blacklisted and placed BEFORE the price data: a prefix-sliced appendix would lose it.
         commentList: commentNoise(60, "I"),
-        // `page` is a generic noise key, but it carries structured data, so the body buried in it
-        // must still be found and the subtree must not be stripped.
-        page: {
-          articleInfo: { title: "I 标题", plain: iBody },
-          product: { price: 99, offers: [{ id: "x1", price: 99 }], specs: { cpu: "4 核" } },
+        // Body lives under a non-noise key so body-first can still trigger (findBestContent now
+        // strictly skips noise subtrees; a body buried under one is covered by L1 / L2).
+        fallback: {
+          '#url:"/api/product?id=21"': {
+            articleInfo: { title: "I 标题", plain: iBody },
+            product: { price: 99, offers: [{ id: "x1", price: 99 }], specs: { cpu: "4 核" } },
+          },
         },
       },
     },
@@ -447,10 +455,12 @@ ok("J: denoising that would leave <5% of the state JSON falls back to the raw JS
   const j = {
     props: {
       pageProps: {
-        navList: navNoise(120, "J"),
-        "header-advertisement": { content: "J_AD_NOISE_TOKEN " + "广告文案".repeat(200) },
-        tdk: { description: "J_TDK_NOISE_TOKEN " + "描述".repeat(200) },
-        session: { token: "J_SESSION_NOISE_TOKEN " + "会话".repeat(200) },
+        // Pure-noise bulk sized so the raw JSON still fits the 40000 budget while the denoised
+        // JSON stays far below 5% of it (which is what makes the safety net fire).
+        navList: navNoise(280, "J"),
+        "header-advertisement": { content: "J_AD_NOISE_TOKEN " + "广告文案".repeat(20) },
+        tdk: { description: "J_TDK_NOISE_TOKEN " + "描述".repeat(20) },
+        session: { token: "J_SESSION_NOISE_TOKEN " + "会话".repeat(20) },
       },
     },
   };
@@ -459,6 +469,83 @@ ok("J: denoising that would leave <5% of the state JSON falls back to the raw JS
   assert.ok(!ex.text.includes("body-first"), "no body-first");
   assert.ok(ex.text.includes("导航菜单项"), "raw JSON kept instead of an empty shell");
   assert.ok(ex.text.includes("J_AD_NOISE_TOKEN"), "ad subtree kept because denoising would gut the block");
+});
+
+ok("K: advertisement carrying product/offers can never become the body", () => {
+  const kBody = ("K_BODY_KEY_SENTENCE " + "这是真正的正文内容，用来验证广告文案不会冒充正文。".repeat(20)).padEnd(900, "。");
+  const kAd = ("K_AD_COPY_TOKEN " + "立即领取腾讯云代金券，限时活动不容错过。".repeat(60)).padEnd(2400, "！");
+  const k = {
+    props: {
+      pageProps: {
+        navList: navNoise(40, "K"),
+        commentList: commentNoise(80, "K"),
+        "header-advertisement": { product: { price: 1, offers: [{ id: "ad1", price: 1 }] }, content: kAd },
+        article: { plain: kBody },
+      },
+    },
+  };
+  const full = JSON.stringify(k).length;
+  assert.ok(full >= 8000, `state JSON is >=8k (${full})`);
+  const ex = extractEmbeddedData(nextShellOf(k));
+  assert.equal(ex.found, true);
+  assert.ok(ex.text.includes("body-first"), "body-first path taken");
+  assert.ok(ex.text.includes("K_BODY_KEY_SENTENCE"), "real body emitted");
+  assert.ok(!ex.text.includes("K_AD_COPY_TOKEN"), "advertisement copy never emitted");
+});
+
+ok("L1: body buried under a generic noise key (page) survives denoising in a large state", () => {
+  const lBody = ("L1_BODY_KEY_SENTENCE " + "这是藏在通用噪音键下的正文，必须在降级路径中保住。".repeat(20)).padEnd(900, "。");
+  const l1 = {
+    props: {
+      pageProps: {
+        navList: navNoise(60, "L1"),
+        commentList: commentNoise(60, "L1"),
+        page: { article: { plain: lBody } },
+      },
+    },
+  };
+  const full = JSON.stringify(l1).length;
+  assert.ok(full >= 8000, `state JSON is >=8k (${full})`);
+  const ex = extractEmbeddedData(nextShellOf(l1));
+  assert.equal(ex.found, true);
+  assert.ok(!ex.text.includes("body-first"), "a body under a noise key must not trigger body-first");
+  assert.ok(ex.text.includes("L1_BODY_KEY_SENTENCE"), "body under page survives denoising");
+  assert.ok(!ex.text.includes("导航菜单项"), "navList noise still stripped");
+});
+
+ok("L2: body buried under a generic noise key survives in a small state", () => {
+  const l2 = { props: { pageProps: { page: { article: { plain: "L2_BODY_KEY_SENTENCE " + "正文内容。".repeat(8) } } } } };
+  const full = JSON.stringify(l2).length;
+  assert.ok(full < 8000, `state JSON is small (${full})`);
+  const ex = extractEmbeddedData(nextShellOf(l2));
+  assert.equal(ex.found, true);
+  assert.ok(!ex.text.includes("body-first"), "small state never triggers body-first");
+  assert.ok(ex.text.includes("L2_BODY_KEY_SENTENCE"), "body under page survives denoising");
+});
+
+ok("M: weighted appendix keeps price/offers/specs ahead of a flood of ratings", () => {
+  const mBody = ("M_BODY_KEY_SENTENCE " + "这是正文内容，用来验证权重排序的附录不会被评分淹没。".repeat(60)).padEnd(3000, "。");
+  const rated = Array.from({ length: 60 }, (_, i) => ({ id: i, user: `用户${i}`, rating: 1 + (i % 5), createdAt: "2026-12-01" }));
+  const m = {
+    props: {
+      pageProps: {
+        navList: navNoise(40, "M"),
+        commentList: rated,
+        articleInfo: { title: "M 标题", plain: mBody },
+        product: { price: 4242, offers: [{ id: "m1", price: 4242 }], specs: { cpu: "8 核" } },
+      },
+    },
+  };
+  const full = JSON.stringify(m).length;
+  assert.ok(full >= 8000, `state JSON is >=8k (${full})`);
+  const ex = extractEmbeddedData(nextShellOf(m));
+  assert.equal(ex.found, true);
+  assert.ok(ex.text.includes("body-first"), "body-first path taken");
+  assert.ok(ex.text.includes("M_BODY_KEY_SENTENCE"), "body recovered");
+  assert.ok(ex.text.includes("4242"), "price kept in the appendix");
+  assert.ok(ex.text.includes("offers"), "offers kept in the appendix");
+  assert.ok(ex.text.includes("specs"), "specs kept in the appendix");
+  assert.ok(ex.text.includes("structured entries omitted"), "omission marker present");
 });
 
 ok("pruneHtmlBoilerplate strips script/style/data:URI & keeps nested <article> + <title>", () => {
