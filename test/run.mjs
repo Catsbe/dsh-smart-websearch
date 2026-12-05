@@ -228,22 +228,34 @@ console.log("T2 baidu mu extraction, redirect fallback & anti-bot");
   const baiduAds = await searchBaidu("测试查询", 8, {}, undefined, baseCfg, async (url, opts) => {
     const s = String(url);
     if (s.includes("baidu.com/s")) return htmlRes(baiduAdPage);
-    if (s.includes("baidu.com/link?url=wenku")) {
-      adRedirectHits++;
-      return { ok: false, status: 302, headers: new Headers({ location: "https://wenku.baidu.com/view/abc?fr=aladdin266&ind=1&aigcsid=xyz" }), body: null };
-    }
-    if (s.includes("baidu.com/link?url=ok")) {
-      return { ok: false, status: 302, headers: new Headers({ location: "https://organic.example/1" }), body: null };
-    }
-    if (s.includes("baidu.com/link?url=baike")) {
-      return { ok: false, status: 302, headers: new Headers({ location: "https://baike.baidu.com/item/测试查询" }), body: null };
-    }
-    if (s.includes("baidu.php")) { adRedirectHits++; return { ok: false, status: 302, headers: new Headers({ location: "https://ad.example/landing" }), body: null }; }
+    adRedirectHits++;
     throw new Error("unexpected url " + s);
   });
   ok(baiduAds.length === 2 && baiduAds[0].url === "https://organic.example/1" && baiduAds[1].url === "https://baike.baidu.com/item/测试查询", "baidu drops ad / aladdin / AI-card results and keeps organic + baike");
   ok(!baiduAds.some((r) => /baidu\.php|wenku\.baidu\.com|chat\.baidu\.com|ad\.example/.test(r.url)), "no ad redirect, wenku aladdin or chat.baidu URL leaks into results");
-  ok(adRedirectHits === 1, "baidu.php ad redirect is never resolved (only the wenku link? was followed)");
+  ok(adRedirectHits === 0, "ad / aladdin cards are dropped before any redirect request");
+
+  // Natural Baidu content hosts must survive (only ads, tracking params and product cards are dropped)
+  const baiduNaturalPage = `<html><body>
+    <div class="result c-container" mu="https://wenku.baidu.com/view/abc123"><h3><a href="http://www.baidu.com/link?url=w1">测试查询 文库文档</a></h3><span class="content-right">测试查询 文库</span></div>
+    <div class="result c-container" mu="https://xueshu.baidu.com/paper/xyz"><h3><a href="http://www.baidu.com/link?url=w2">测试查询 学术论文</a></h3><span class="content-right">测试查询 学术</span></div>
+    <div class="result c-container" mu="https://haokan.baidu.com/v/123"><h3><a href="http://www.baidu.com/link?url=w3">测试查询 好看视频</a></h3><span class="content-right">测试查询 视频</span></div>
+    <div class="result c-container" mu="https://pan.baidu.com/s/abc"><h3><a href="http://www.baidu.com/link?url=w4">测试查询 网盘资源</a></h3><span class="content-right">测试查询 网盘</span></div>
+  </body></html>`;
+  const baiduNatural = await searchBaidu("测试查询", 8, {}, undefined, baseCfg, async () => htmlRes(baiduNaturalPage));
+  ok(baiduNatural.length === 4, "natural wenku / xueshu / haokan / pan results are kept");
+
+  // Filtered cards must be topped up from later organic results instead of shrinking the list
+  const noiseCards = Array.from({ length: 12 }, (_, i) =>
+    `<div class="result c-container" mu="http://nourl.ubs.baidu.com/${i}"><h3><a href="https://chat.baidu.com/search?i=${i}">测试查询 卡片${i}</a></h3><span class="content-right">测试查询</span></div>`).join("");
+  const organicCards = Array.from({ length: 8 }, (_, i) =>
+    `<div class="result c-container" mu="https://organic${i}.example/${i}"><h3><a href="http://www.baidu.com/link?url=o${i}">测试查询 自然${i}</a></h3><span class="content-right">测试查询</span></div>`).join("");
+  const baiduFilled = await searchBaidu("测试查询", 8, {}, undefined, baseCfg, async (url) => {
+    const s = String(url);
+    if (s.includes("baidu.com/s")) return htmlRes(`<html><body>${noiseCards}${organicCards}</body></html>`);
+    throw new Error("unexpected url " + s);
+  });
+  ok(baiduFilled.length === 8 && baiduFilled.every((r) => r.url.startsWith("https://organic")), "filtered cards are topped up from later organic results (8/8)");
 }
 
 // T3 DDG-Lite: uddg decode, relevance & anti-bot
@@ -369,6 +381,16 @@ console.log("T5 hedge, cooldown, inflight dedup, cacheKey & blockedDomains");
   ok(!st.isCooling("e", Date.now() + 300001), "empty cooldown expires");
   st.recordSuccess("e", 10, 2);
   ok(!st.isCooling("e") && st.snapshot().find((s) => s.name === "e")?.emptyStreak === 0, "a successful answer clears the empty streak and cooldown");
+
+  // An empty streak must never shorten or relabel a stronger cooldown (quota = 30 min)
+  const stQ = createEngineStats();
+  stQ.recordFailure("q", 10, new Error("exa quota exceeded"), { hasApiKey: false });
+  const qBefore = stQ.snapshot().find((s) => s.name === "q");
+  stQ.recordSuccess("q", 10, 0);
+  stQ.recordSuccess("q", 10, 0);
+  stQ.recordSuccess("q", 10, 0);
+  const qAfter = stQ.snapshot().find((s) => s.name === "q");
+  ok(qBefore?.cooldownReason === "quota" && qAfter?.cooldownReason === "quota" && qAfter.coolingMs >= qBefore.coolingMs - 100, "empty streak never shortens or relabels a stronger quota cooldown");
 
   // Provider level: a persistently empty engine (Bing serving junk through this exit) is skipped after 3 empties
   let emptyBingCalls = 0;

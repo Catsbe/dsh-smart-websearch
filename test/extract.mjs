@@ -100,19 +100,25 @@ ok("dedup identical blocks", () => {
 });
 
 /* ── body-first extraction for SPA state dumps (signal vs noise) ── */
-const tcBody = "# 深入理解 Serverless 架构\n\n"
-  + "Serverless 让开发者专注于业务逻辑，基础设施由云厂商托管，BODYMARKER 段落。\n".repeat(60)
-  + "\n## 核心结论\n\nBODYMARKER_END 正文结束标记。";
-const tcNavList = Array.from({ length: 40 }, (_, i) => ({
+const navNoise = (count, tag = "") => Array.from({ length: count }, (_, i) => ({
   id: i,
-  name: `导航菜单项${i}`,
+  name: `导航菜单项${i}${tag}`,
   url: `/nav/${i}`,
   subMenu: [{ name: `子菜单${i}`, url: `/nav/${i}/sub` }],
 }));
+const nextShellOf = (state) => `<html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(state)}</script></body></html>`;
+
+/* A — real Tencent shape: `articleInfo.content` is a block array, the prose lives in `articleInfo.plain`. */
+const tcCodeBlock = "class Person:\n  def __init__(self, fname, lname):\n    self.firstname = fname\n    self.lastname = lname\n\n  def printname(self):\n    print(self.firstname, self.lastname)\n"
+  + "# CODEBLOCK_ONLY_TOKEN 这段文本只出现在块数组里，绝不应出现在输出中\n"
+  + "x = 1\n".repeat(60);
+const tcPlain = "# Python 极速入门\n\n"
+  + "Python 语法简洁，强制缩进，缩进可以使用任意数量的空格。PLAIN_KEY_SENTENCE 这是正文关键句。\n".repeat(30)
+  + "\n## 总结\n\nPLAIN_TAIL_MARKER 正文结束。";
 const tcNextData = {
   props: {
     pageProps: {
-      navList: tcNavList,
+      navList: navNoise(80),
       "activity-popup": { title: "限时活动", desc: "ACTIVITYNOISE 立即领取代金券" },
       "header-advertisement": { text: "ADVERTNOISE 腾讯云广告位" },
       textLink: [{ name: "百科词条", url: "https://baike.example/word" }],
@@ -124,8 +130,9 @@ const tcNextData = {
       fallback: {
         '#url:"/api/article/detail?id=2775299"': {
           articleInfo: {
-            title: "深入理解 Serverless 架构",
-            content: tcBody,
+            title: "Python 极速入门",
+            content: { blocks: [{ key: "b1", type: "code-block", text: tcCodeBlock }], entityMap: {} },
+            plain: tcPlain,
             author: { nickname: "云原生作者" },
             publishTime: "2026-11-20 10:00:00",
           },
@@ -138,27 +145,98 @@ const tcNextData = {
   buildId: "BUILDIDNOISE",
   __N_SSP: true,
 };
-const tcHtml = `<html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(tcNextData)}</script></body></html>`;
+const tcHtml = nextShellOf(tcNextData);
 
-ok("A: __NEXT_DATA__ body-first keeps body, drops nav/ad/SEO/session/build noise", () => {
+ok("A: real shape (block-array content + plain) -> plain body kept, code block & noise dropped", () => {
   const ex = extractEmbeddedData(tcHtml);
   assert.equal(ex.found, true);
-  assert.ok(ex.text.includes("BODYMARKER_END"), "body tail recovered");
-  assert.ok(ex.text.includes("Serverless 让开发者专注于业务逻辑"), "body paragraph recovered");
+  assert.ok(ex.text.includes("body-first"), "body-first path taken");
+  assert.ok(ex.text.includes("PLAIN_KEY_SENTENCE"), "plain body recovered");
+  assert.ok(ex.text.includes("PLAIN_TAIL_MARKER"), "plain tail recovered");
   assert.ok(ex.text.includes("2026-11-20"), "short high-signal publish time kept");
   assert.ok(ex.text.includes("云原生作者"), "short high-signal author nickname kept");
-  for (const noise of ["导航菜单项", "ACTIVITYNOISE", "ADVERTNOISE", "TDKMETA", "SESSIONNOISE", "BUILDIDNOISE", "navList"]) {
+  assert.ok(!ex.text.includes("CODEBLOCK_ONLY_TOKEN"), "text that only exists in content.blocks is not emitted");
+  for (const noise of ["导航菜单项", "ACTIVITYNOISE", "ADVERTNOISE", "TDKMETA", "SESSIONNOISE", "BUILDIDNOISE"]) {
     assert.ok(!ex.text.includes(noise), `noise dropped: ${noise}`);
   }
   const full = JSON.stringify(tcNextData).length;
   assert.ok(ex.text.length < full * 0.6, `output ${ex.text.length} chars < 60% of ${full} chars of state JSON`);
 });
 
+ok("A2: >100k state JSON with a 797-char candidate -> 5% gate rejects body-first, plain survives", () => {
+  const a2Plain = ("A2_PLAIN_KEY_SENTENCE " + "这是降级路径下仍然必须保留的正文关键句。".repeat(36)).padEnd(797, "。");
+  assert.equal(a2Plain.length, 797, "fixture candidate is exactly 797 chars");
+  const a2 = {
+    props: {
+      pageProps: {
+        navList: navNoise(1100, "A2"),
+        fallback: {
+          '#url:"/api/article/detail?id=2"': {
+            articleInfo: {
+              title: "A2 标题",
+              content: { blocks: [{ text: "A2_BLOCK_TEXT ".repeat(20) }] },
+              plain: a2Plain,
+            },
+          },
+        },
+      },
+    },
+  };
+  const full = JSON.stringify(a2).length;
+  assert.ok(full > 100000, `state JSON is >100k (${full})`);
+  const ex = extractEmbeddedData(nextShellOf(a2));
+  assert.equal(ex.found, true);
+  assert.ok(!ex.text.includes("body-first"), "797 / >100k = <1% must not enable body-first");
+  assert.ok(ex.text.includes("A2_PLAIN_KEY_SENTENCE"), "plain body still present in the denoised JSON");
+  assert.ok(ex.text.includes('"plain"'), "plain field survives the fallback path");
+});
+
+ok("A3: 800-char advertisement under header-advertisement cannot beat the real body", () => {
+  const a3Body = ("A3_BODY_KEY_SENTENCE " + "这是真正的正文内容，用来验证广告不会击败正文。".repeat(10)).padEnd(300, "。");
+  const a3Ad = ("A3_AD_NOISE_TOKEN " + "立即领取腾讯云代金券，限时活动不容错过。".repeat(30)).padEnd(800, "！");
+  const a3 = {
+    props: {
+      pageProps: {
+        navList: navNoise(80, "A3"),
+        "header-advertisement": { content: a3Ad },
+        fallback: { '#url:"/api/article/detail?id=3"': { articleInfo: { title: "A3 标题", plain: a3Body } } },
+      },
+    },
+  };
+  const ex = extractEmbeddedData(nextShellOf(a3));
+  assert.equal(ex.found, true);
+  assert.ok(ex.text.includes("A3_BODY_KEY_SENTENCE"), "real body present");
+  assert.ok(!ex.text.includes("A3_AD_NOISE_TOKEN"), "advertisement never emitted");
+  assert.ok(!ex.text.includes("body-first"), "300 chars of a >8k state JSON is below the 5% gate");
+});
+
+ok("A4: 3k base64 data URI under `data` cannot beat the real body", () => {
+  const a4Base64 = "data:image/png;base64," + "A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6".repeat(90);
+  const a4Body = ("A4_BODY_KEY_SENTENCE " + "这是真正的正文，用来验证 base64 垃圾不会击败正文。".repeat(20)).padEnd(600, "。");
+  const a4Ad = ("A4_AD_NOISE_TOKEN " + "立即领取腾讯云代金券，限时活动不容错过。".repeat(30)).padEnd(800, "！");
+  const a4 = {
+    props: {
+      pageProps: {
+        navList: navNoise(45, "A4"),
+        "header-advertisement": { content: a4Ad },
+        data: { content: a4Base64, raw: a4Base64, kind: "cover" },
+        fallback: { '#url:"/api/article/detail?id=4"': { articleInfo: { title: "A4 标题", plain: a4Body, publishTime: "2026-12-02" } } },
+      },
+    },
+  };
+  const ex = extractEmbeddedData(nextShellOf(a4));
+  assert.equal(ex.found, true);
+  assert.ok(ex.text.includes("body-first"), "body-first path taken");
+  assert.ok(ex.text.includes("A4_BODY_KEY_SENTENCE"), "real body chosen over the base64 payload");
+  assert.ok(!ex.text.includes("A1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6"), "base64 payload not emitted");
+  assert.ok(!ex.text.includes("A4_AD_NOISE_TOKEN"), "advertisement not chosen");
+});
+
 ok("B: no body candidate -> noise stripped but still found=true", () => {
   const noBody = {
     props: {
       pageProps: {
-        navList: tcNavList,
+        navList: navNoise(40, "B"),
         "activity-popup": { text: "ACTIVITYNOISE2 活动弹窗" },
         "header-advertisement": { text: "ADVERTNOISE2 广告位" },
         textLink: [{ name: "百科词条2", url: "https://baike.example/word2" }],
@@ -166,34 +244,134 @@ ok("B: no body candidate -> noise stripped but still found=true", () => {
         session: { sid: "SESSIONNOISE2" },
         buildId: "BUILDIDNOISE2",
         query: { id: "1" },
-        fallback: { x: { note: "FALLBACKNOISE" } },
         pageInfo: { total: 12, pageSize: 20 },
       },
     },
     page: "/list",
     __N_SSP: true,
   };
-  const html = `<html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(noBody)}</script></body></html>`;
-  const ex = extractEmbeddedData(html);
+  const ex = extractEmbeddedData(nextShellOf(noBody));
   assert.equal(ex.found, true, "noise filtering must not turn the block into 'no data'");
   assert.ok(ex.text.includes("__NEXT_DATA__"));
   assert.ok(ex.text.includes('"total":12'), "short real fields survive");
-  for (const noise of ["导航菜单项", "ACTIVITYNOISE2", "ADVERTNOISE2", "SESSIONNOISE2", "BUILDIDNOISE2", "FALLBACKNOISE"]) {
+  for (const noise of ["导航菜单项", "ACTIVITYNOISE2", "ADVERTNOISE2", "SESSIONNOISE2", "BUILDIDNOISE2"]) {
     assert.ok(!ex.text.includes(noise), `noise dropped: ${noise}`);
   }
 });
 
 ok("C: over-long body truncated by maxChars without lone surrogates", () => {
   const emojiBody = "😀".repeat(800) + "正文段落🧪内容。".repeat(40);
-  const data = { props: { pageProps: { articleInfo: { title: "Emoji 正文", content: emojiBody, publishTime: "2026-12-01" } } } };
-  const html = `<html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(data)}</script></body></html>`;
+  const data = {
+    props: {
+      pageProps: {
+        navList: navNoise(80, "C"),
+        fallback: { '#url:"/api/article/detail?id=9"': { articleInfo: { title: "Emoji 正文", plain: emojiBody, publishTime: "2026-12-01" } } },
+      },
+    },
+  };
+  const html = nextShellOf(data);
   for (const maxChars of [280, 301, 302, 303, 400]) {
     const ex = extractEmbeddedData(html, { maxChars });
     assert.equal(ex.found, true);
+    assert.ok(ex.text.includes("body-first"), `body-first path taken at maxChars=${maxChars}`);
     assert.ok(ex.text.includes("truncated"), `body truncated at maxChars=${maxChars}`);
     assert.ok(ex.text.includes("😀"), `body head kept at maxChars=${maxChars}`);
     assert.ok(!/[\uD800-\uDFFF]/.test(ex.text.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, "")), `no lone UTF-16 surrogates at maxChars=${maxChars}`);
   }
+});
+
+ok("D: small state JSON keeps price/offers/specs instead of body-first", () => {
+  const d = {
+    props: {
+      pageProps: {
+        product: {
+          title: "Pro Plan",
+          description: ("D_DESCRIPTION " + "这是一段四百字符左右的商品描述。".repeat(18)).padEnd(400, "。"),
+          price: 99,
+          offers: [{ id: "o1", price: 99, store: "源头店" }],
+          specs: { cpu: "4 核", ram: "8 GB", disk: "100 GB SSD" },
+          tags: ["cloud", "pro"],
+        },
+      },
+    },
+  };
+  const full = JSON.stringify(d).length;
+  assert.ok(full < 8000, `state JSON is small (${full})`);
+  const ex = extractEmbeddedData(nextShellOf(d));
+  assert.equal(ex.found, true);
+  assert.ok(!ex.text.includes("body-first"), "a <8k state JSON must not trigger body-first");
+  assert.ok(ex.text.includes('"price":99'), "price kept");
+  assert.ok(ex.text.includes("offers"), "offers kept");
+  assert.ok(ex.text.includes("specs"), "specs kept");
+});
+
+ok("E: no body candidate -> price/offers under pageProps.fallback survive", () => {
+  const e = {
+    props: {
+      pageProps: {
+        navList: navNoise(10, "E"),
+        fallback: { '#url:"/api/product?id=7"': { product: { name: "E 商品", price: 12, offers: [{ id: "e1", price: 12 }] } } },
+      },
+    },
+    page: "/p",
+    buildId: "E_BUILD",
+  };
+  const ex = extractEmbeddedData(nextShellOf(e));
+  assert.equal(ex.found, true);
+  assert.ok(!ex.text.includes("body-first"), "no >=200-char candidate -> no body-first");
+  assert.ok(ex.text.includes('"price":12'), "price under fallback kept");
+  assert.ok(ex.text.includes("offers"), "offers under fallback kept");
+});
+
+ok("F: non-state block (JSON-LD) is never noise-stripped", () => {
+  const ld = {
+    "@context": "https://schema.org",
+    "@type": "Product",
+    name: "F Product",
+    link: "https://example.com/f",
+    meta: { title: "F meta" },
+    page: { id: 3 },
+    platform: "web",
+    env: "prod",
+    session: { sid: "F_SESSION_TOKEN" },
+    query: { q: "f" },
+    fallback: { cached: true },
+  };
+  const html = `<html><body><script type="application/ld+json">${JSON.stringify(ld)}</script></body></html>`;
+  const ex = extractEmbeddedData(html);
+  assert.equal(ex.found, true);
+  assert.ok(!ex.text.includes("body-first"), "JSON-LD is not a state block");
+  for (const key of ["link", "meta", "page", "platform", "env", "session", "query", "fallback"]) {
+    assert.ok(ex.text.includes(`"${key}"`), `JSON-LD field kept: ${key}`);
+  }
+  assert.ok(ex.text.includes("F_SESSION_TOKEN"), "JSON-LD subtree values kept");
+  assert.ok(ex.text.includes("https://example.com/f"), "JSON-LD link value kept");
+});
+
+ok("G: body-first keeps price/offers/specs via the structured-data appendix", () => {
+  const gBody = ("G_BODY_KEY_SENTENCE " + "这是正文内容，用来验证结构化数据附录仍然保留短字段。".repeat(20)).padEnd(900, "。");
+  const g = {
+    props: {
+      pageProps: {
+        navList: navNoise(80, "G"),
+        fallback: {
+          '#url:"/api/product?id=11"': {
+            articleInfo: { title: "G 标题", plain: gBody },
+            product: { price: 99, offers: [{ id: "g1", price: 99 }], specs: { cpu: "4 核", ram: "8 GB" } },
+          },
+        },
+      },
+    },
+  };
+  const ex = extractEmbeddedData(nextShellOf(g));
+  assert.equal(ex.found, true);
+  assert.ok(ex.text.includes("body-first"), "body-first path taken");
+  assert.ok(ex.text.includes("G_BODY_KEY_SENTENCE"), "body recovered");
+  assert.ok(ex.text.includes("structured data (strings >200 chars omitted)"), "appendix header present");
+  assert.ok(ex.text.includes('"price":99'), "price survives in the appendix");
+  assert.ok(ex.text.includes("offers"), "offers survives in the appendix");
+  assert.ok(ex.text.includes("specs"), "specs survives in the appendix");
+  assert.ok(!ex.text.includes("导航菜单项"), "noise still stripped from the appendix");
 });
 
 ok("pruneHtmlBoilerplate strips script/style/data:URI & keeps nested <article> + <title>", () => {
