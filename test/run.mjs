@@ -392,6 +392,13 @@ console.log("T5 hedge, cooldown, inflight dedup, cacheKey & blockedDomains");
   const qAfter = stQ.snapshot().find((s) => s.name === "q");
   ok(qBefore?.cooldownReason === "quota" && qAfter?.cooldownReason === "quota" && qAfter.coolingMs >= qBefore.coolingMs - 100, "empty streak never shortens or relabels a stronger quota cooldown");
 
+  const stB = createEngineStats();
+  stB.recordFailure("b", 10, new Error("bing bot-wall challenge (HTTP 202)"), { hasApiKey: false });
+  stB.recordSuccess("b", 10, 0);
+  stB.recordSuccess("b", 10, 0);
+  stB.recordSuccess("b", 10, 0);
+  ok(stB.snapshot().find((s) => s.name === "b")?.cooldownReason === "bot-wall", "empty streak never relabels an equal-strength bot-wall cooldown");
+
   // Provider level: a persistently empty engine (Bing serving junk through this exit) is skipped after 3 empties
   let emptyBingCalls = 0;
   const pEmpty = makeSearchProvider({

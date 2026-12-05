@@ -106,6 +106,14 @@ const navNoise = (count, tag = "") => Array.from({ length: count }, (_, i) => ({
   url: `/nav/${i}`,
   subMenu: [{ name: `子菜单${i}`, url: `/nav/${i}/sub` }],
 }));
+/** Not blacklisted and free of content/struct keys — realistic non-noise bulk data. */
+const commentNoise = (count, tag = "") => Array.from({ length: count }, (_, i) => ({
+  id: i,
+  user: `用户${i}${tag}`,
+  createdAt: `2026-12-0${(i % 9) + 1}`,
+  likeCount: i * 3,
+  floor: i + 1,
+}));
 const nextShellOf = (state) => `<html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify(state)}</script></body></html>`;
 
 /* A — real Tencent shape: `articleInfo.content` is a block array, the prose lives in `articleInfo.plain`. */
@@ -169,7 +177,9 @@ ok("A2: >100k state JSON with a 797-char candidate -> 5% gate rejects body-first
   const a2 = {
     props: {
       pageProps: {
-        navList: navNoise(1100, "A2"),
+        navList: navNoise(1000, "A2"),
+        // Not blacklisted: keeps the denoised JSON above the 5% "empty shell" safety net.
+        commentList: commentNoise(80, "A2"),
         fallback: {
           '#url:"/api/article/detail?id=2"': {
             articleInfo: {
@@ -189,6 +199,7 @@ ok("A2: >100k state JSON with a 797-char candidate -> 5% gate rejects body-first
   assert.ok(!ex.text.includes("body-first"), "797 / >100k = <1% must not enable body-first");
   assert.ok(ex.text.includes("A2_PLAIN_KEY_SENTENCE"), "plain body still present in the denoised JSON");
   assert.ok(ex.text.includes('"plain"'), "plain field survives the fallback path");
+  assert.ok(!ex.text.includes("导航菜单项"), "denoised path taken (5% safety net not triggered)");
 });
 
 ok("A3: 800-char advertisement under header-advertisement cannot beat the real body", () => {
@@ -198,6 +209,7 @@ ok("A3: 800-char advertisement under header-advertisement cannot beat the real b
     props: {
       pageProps: {
         navList: navNoise(80, "A3"),
+        commentList: commentNoise(60, "A3"),
         "header-advertisement": { content: a3Ad },
         fallback: { '#url:"/api/article/detail?id=3"': { articleInfo: { title: "A3 标题", plain: a3Body } } },
       },
@@ -236,7 +248,7 @@ ok("B: no body candidate -> noise stripped but still found=true", () => {
   const noBody = {
     props: {
       pageProps: {
-        navList: navNoise(40, "B"),
+        navList: navNoise(12, "B"),
         "activity-popup": { text: "ACTIVITYNOISE2 活动弹窗" },
         "header-advertisement": { text: "ADVERTNOISE2 广告位" },
         textLink: [{ name: "百科词条2", url: "https://baike.example/word2" }],
@@ -244,6 +256,8 @@ ok("B: no body candidate -> noise stripped but still found=true", () => {
         session: { sid: "SESSIONNOISE2" },
         buildId: "BUILDIDNOISE2",
         query: { id: "1" },
+        // Non-noise bulk keeps the denoised JSON above the 5% "empty shell" safety net.
+        commentList: commentNoise(20, "B"),
         pageInfo: { total: 12, pageSize: 20 },
       },
     },
@@ -372,6 +386,79 @@ ok("G: body-first keeps price/offers/specs via the structured-data appendix", ()
   assert.ok(ex.text.includes("offers"), "offers survives in the appendix");
   assert.ok(ex.text.includes("specs"), "specs survives in the appendix");
   assert.ok(!ex.text.includes("导航菜单项"), "noise still stripped from the appendix");
+});
+
+ok("H: structured data under generic noise keys (page / meta) survives denoising", () => {
+  const h = {
+    props: {
+      pageProps: {
+        navList: navNoise(20, "H"),
+        "header-advertisement": { text: "H_AD_NOISE_TOKEN 广告位" },
+        page: { title: "T", price: 42.5, offers: [{ id: "p1", price: 42.5 }], specs: { cpu: "8 核" } },
+        meta: { price: 42.5, offers: [{ id: "m1", price: 42.5 }], specs: { cpu: "8 核" } },
+      },
+    },
+  };
+  const ex = extractEmbeddedData(nextShellOf(h));
+  assert.equal(ex.found, true);
+  assert.ok(!ex.text.includes("body-first"), "small state JSON -> no body-first");
+  assert.ok(ex.text.includes('"price":42.5'), "price under page/meta kept");
+  assert.ok(ex.text.includes("offers"), "offers under page/meta kept");
+  assert.ok(ex.text.includes("specs"), "specs under page/meta kept");
+  assert.ok(ex.text.includes("8 核"), "specs value kept");
+  assert.ok(!ex.text.includes("导航菜单项"), "pure noise subtree (navList) still stripped");
+  assert.ok(!ex.text.includes("H_AD_NOISE_TOKEN"), "pure noise subtree (header-advertisement) still stripped");
+});
+
+ok("I: body-first appendix extracts price/offers/specs by key, not by prefix", () => {
+  const iBody = ("I_BODY_KEY_SENTENCE " + "这是正文内容，用来验证按键抽取的附录不受前置数据影响。".repeat(20)).padEnd(900, "。");
+  const i = {
+    props: {
+      pageProps: {
+        navList: navNoise(80, "I"),
+        // Not blacklisted and placed BEFORE the price data: a prefix-sliced appendix would lose it.
+        commentList: commentNoise(60, "I"),
+        // `page` is a generic noise key, but it carries structured data, so the body buried in it
+        // must still be found and the subtree must not be stripped.
+        page: {
+          articleInfo: { title: "I 标题", plain: iBody },
+          product: { price: 99, offers: [{ id: "x1", price: 99 }], specs: { cpu: "4 核" } },
+        },
+      },
+    },
+  };
+  const full = JSON.stringify(i).length;
+  assert.ok(full >= 8000, `state JSON is >=8k (${full})`);
+  for (const maxChars of [40000, 12000]) {
+    const ex = extractEmbeddedData(nextShellOf(i), { maxChars });
+    assert.equal(ex.found, true);
+    assert.ok(ex.text.includes("body-first"), `body-first path taken (maxChars=${maxChars})`);
+    assert.ok(ex.text.includes("I_BODY_KEY_SENTENCE"), `body recovered (maxChars=${maxChars})`);
+    assert.ok(ex.text.includes("structured data (strings >200 chars omitted)"), `appendix header (maxChars=${maxChars})`);
+    assert.ok(ex.text.includes('"price":99'), `price in appendix (maxChars=${maxChars})`);
+    assert.ok(ex.text.includes("offers"), `offers in appendix (maxChars=${maxChars})`);
+    assert.ok(ex.text.includes("specs"), `specs in appendix (maxChars=${maxChars})`);
+    assert.ok(ex.text.includes("4 核"), `specs value in appendix (maxChars=${maxChars})`);
+    assert.ok(!ex.text.includes("导航菜单项"), `noise still stripped (maxChars=${maxChars})`);
+  }
+});
+
+ok("J: denoising that would leave <5% of the state JSON falls back to the raw JSON", () => {
+  const j = {
+    props: {
+      pageProps: {
+        navList: navNoise(120, "J"),
+        "header-advertisement": { content: "J_AD_NOISE_TOKEN " + "广告文案".repeat(200) },
+        tdk: { description: "J_TDK_NOISE_TOKEN " + "描述".repeat(200) },
+        session: { token: "J_SESSION_NOISE_TOKEN " + "会话".repeat(200) },
+      },
+    },
+  };
+  const ex = extractEmbeddedData(nextShellOf(j), { maxChars: 40000 });
+  assert.equal(ex.found, true);
+  assert.ok(!ex.text.includes("body-first"), "no body-first");
+  assert.ok(ex.text.includes("导航菜单项"), "raw JSON kept instead of an empty shell");
+  assert.ok(ex.text.includes("J_AD_NOISE_TOKEN"), "ad subtree kept because denoising would gut the block");
 });
 
 ok("pruneHtmlBoilerplate strips script/style/data:URI & keeps nested <article> + <title>", () => {

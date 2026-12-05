@@ -91,6 +91,10 @@ window.__ModuleLoader__.load({
       colState: "状态",
       stateOk: "正常",
       stateCooling: "冷却中",
+      reasonEmpty: "连续空结果",
+      reasonBotWall: "反爬验证",
+      reasonQuota: "配额用尽",
+      reasonAuth: "鉴权失败",
       noStats: "本会话尚未产生检索记录，点击右侧按钮可立即测试各通道。",
     };
 
@@ -157,6 +161,10 @@ window.__ModuleLoader__.load({
       colState: "State",
       stateOk: "OK",
       stateCooling: "Cooling",
+      reasonEmpty: "repeated empty results",
+      reasonBotWall: "bot wall",
+      reasonQuota: "quota exhausted",
+      reasonAuth: "auth failed",
       noStats: "No searches recorded yet in this session. Click the test button to verify channels.",
     };
 
@@ -667,7 +675,11 @@ window.__ModuleLoader__.load({
                             jsx("td", {
                               style: { padding: "4px 6px" },
                               children: s.coolingMs !== 0
-                                ? `${t("stateCooling")} (${s.cooldownReason || "wait"})`
+                                ? `${t("stateCooling")} (${s.cooldownReason === "empty" ? t("reasonEmpty")
+                                  : s.cooldownReason === "bot-wall" ? t("reasonBotWall")
+                                  : s.cooldownReason === "quota" ? t("reasonQuota")
+                                  : s.cooldownReason === "auth" ? t("reasonAuth")
+                                  : (s.cooldownReason || "wait")})`
                                 : t("stateOk"),
                             }),
                           ],
